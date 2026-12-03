@@ -39,8 +39,8 @@ from typing import Any, Literal, overload
 import torch
 
 from kornia.core.utils import _autocast_disabled, is_compiling
-from kornia.geometry.conversions import convert_points_from_homogeneous, convert_points_to_homogeneous
-from kornia.geometry.grid import create_meshgrid
+from kornia.geometry.conversions import convert_points_from_homogeneous
+from kornia.geometry.grid import _meshgrid_ramps
 
 __all__ = ["StereoCamera", "StereoException", "reproject_disparity_to_3D"]
 
@@ -569,23 +569,18 @@ def reproject_disparity_to_3D(
     grid_dtype = dtype
     if dtype in (torch.float16, torch.bfloat16) and Q_matrix.dtype in (torch.float32, torch.float64):
         grid_dtype = Q_matrix.dtype
-    uv = create_meshgrid(rows, cols, normalized_coordinates=False, device=device, dtype=grid_dtype)
-    uv = uv.expand(batch_size, -1, -1, -1)
-    # create_meshgrid(normalized_coordinates=False) returns (x, y), so uv[..., 0] is the
-    # column and uv[..., 1] is the row. u is the column and v the row, as in
-    # cv2.reprojectImageTo3D, whose semantics this function provides (#2042). Unbinding
-    # them the other way round fed the row into u and the column into v, which transposed
-    # the two pixel indices in the result.
-    u, v = torch.unbind(uv, dim=-1)
-    u, v = torch.unsqueeze(u, -1), torch.unsqueeze(v, -1)
-    # The pixel count is spelled out: a ``-1`` cannot be inferred for an empty batch.
+    # Build homogeneous coordinates directly from the same pixel ramps as create_meshgrid.
+    # This avoids keeping a full UV grid and an intermediate UVD grid alive during reprojection.
+    # u is the column and v the row, as in cv2.reprojectImageTo3D (#2042).
+    xs, ys = _meshgrid_ramps(rows, cols, False, device, grid_dtype)
+    u = xs.reshape(1, 1, cols, 1).expand(batch_size, rows, cols, 1)
+    v = ys.reshape(1, rows, 1, 1).expand(batch_size, rows, cols, 1)
     # Make the cast explicit because ONNX Concat requires inputs of one dtype.
     disparity = disparity_tensor.to(grid_dtype)
-    uvd = torch.stack((u, v, disparity), 1).reshape(batch_size, 3, rows * cols).permute(0, 2, 1)
     # Preserve transform_points' empty point-set path, including its lack of a Q
     # gradient connection. There are no entries to diagnose in the empty mask.
     if rows * cols == 0:
-        points = uvd.to(dtype).reshape(batch_size, rows, cols, 3)
+        points = torch.cat((u, v, disparity), dim=-1).to(dtype)
         if return_mask:
             return points, torch.empty_like(disparity_tensor, dtype=torch.bool)
         return points
@@ -593,7 +588,9 @@ def reproject_disparity_to_3D(
     # cannot distinguish a placeholder, or finite XYZ produced by infinite W.
     # This is stereo's established bmm/conversion/cast path, shared by both return modes so requesting diagnostics
     # cannot select different arithmetic. Its absolute W cutoff is intentionally distinct from transform_points.
-    uvd_h = convert_points_to_homogeneous(uvd).to(Q_matrix.dtype)
+    ones = torch.ones((), device=device, dtype=grid_dtype).expand_as(disparity)
+    # The pixel count is spelled out: a ``-1`` cannot be inferred for an empty batch.
+    uvd_h = torch.cat((u, v, disparity, ones), dim=-1).reshape(batch_size, rows * cols, 4).to(Q_matrix.dtype)
     Q_t = Q_matrix.expand(batch_size, -1, -1).transpose(-1, -2)
     if torch.jit.is_scripting():
         homogeneous = torch.bmm(uvd_h, Q_t)

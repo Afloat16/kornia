@@ -421,7 +421,7 @@ CASES = [
         [
             depth_img,
             cam1.intrinsics_inverse(),
-            torch.cat([K.geometry.camera.stereo.create_meshgrid(32, 40, False), torch.ones(1, 32, 40, 1)], -1),
+            torch.cat([K.geometry.create_meshgrid(32, 40, False), torch.ones(1, 32, 40, 1)], -1),
         ],
     ),
     _cam(
