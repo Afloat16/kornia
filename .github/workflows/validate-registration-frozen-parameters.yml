@@ -1,0 +1,157 @@
+name: Validate frozen registration parameters
+
+on:
+  push:
+    branches:
+      - validate/registration-frozen-parameters-20261203
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  registration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        torch: ['2.5.1', '2.15.0']
+    env:
+      SOURCE_SHA: 74b62de392a679da125369215cc70415978a260a
+      SOURCE_TREE: 054268c521d737463fc0063e475f06dd9777798c
+      PREVIOUS_SHA: 8ac55b3d9fe2cded1836dcd362711f1a8c4d7363
+      KORNIA_TEST_DEVICE: cpu
+      KORNIA_TEST_DTYPE: float32,float64
+      KORNIA_TEST_OPTIMIZER: aot_eager
+      MKL_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      UV_NO_SYNC: '1'
+    steps:
+      - name: Checkout exact source commit
+        uses: actions/checkout@v7
+        with:
+          ref: 74b62de392a679da125369215cc70415978a260a
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Verify source identity and delta
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          git diff --exit-code
+          python - <<'PY'
+          import subprocess
+          actual = subprocess.check_output(
+              ["git", "diff", "--name-only", "8ac55b3d9fe2cded1836dcd362711f1a8c4d7363", "HEAD"], text=True
+          ).splitlines()
+          assert actual == [
+              "kornia/geometry/transform/image_registrator.py",
+              "tests/geometry/transform/test_image_registrator.py",
+          ], actual
+          print("Source identity and two-file delta verified")
+          PY
+
+      - name: Setup repository environment
+        uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: v0.40.0
+          cache: true
+          environments: default
+
+      - name: Install locked development dependencies
+        run: pixi run -e default install
+
+      - name: Install and verify CPU torch
+        env:
+          PYTORCH_VERSION: ${{ matrix.torch }}
+        run: |
+          pixi run -e default uv run --no-sync uv pip install \
+            --reinstall-package torch --index-url https://download.pytorch.org/whl/cpu "torch==$PYTORCH_VERSION"
+          report="$(pixi run -e default uv run --no-sync python .github/scripts/check_torch_env.py --list-undeclared-sidecars)"
+          printf '%s\n' "$report"
+          stale="$(printf '%s\n' "$report" | sed -n 's/^undeclared-sidecars:[[:space:]]*//p' | tail -n 1)"
+          printf '%s\n' "$report" | grep -q '^undeclared-sidecars:'
+          if [ -n "$stale" ]; then
+            pixi run -e default uv run --no-sync uv pip uninstall $stale
+          fi
+          pixi run -e default uv run --no-sync python .github/scripts/check_torch_env.py \
+            --channel pinned --expected "$PYTORCH_VERSION"
+          .venv/bin/python - <<'PY'
+          import pathlib
+          import sys
+          import kornia
+          print("python:", sys.executable)
+          print("kornia:", kornia.__file__)
+          assert pathlib.Path(kornia.__file__).resolve() == pathlib.Path("kornia/__init__.py").resolve()
+          PY
+
+      - name: Require the new public-API tests to fail against the previous implementation
+        run: |
+          source=kornia/geometry/transform/image_registrator.py
+          regression=tests/geometry/transform/test_image_registrator.py
+          tests_before="$(git hash-object "$regression")"
+          git show "$PREVIOUS_SHA:$source" > "$source"
+          set +e
+          timeout 900 .venv/bin/python -m pytest "$regression" \
+            -k test_register_with_frozen_model_preserves_input_graphs \
+            --device=cpu --dtype=float32,float64 -q --tb=short \
+            --junitxml="$RUNNER_TEMP/registration-old.xml" \
+            > "$RUNNER_TEMP/registration-old.log" 2>&1
+          status=$?
+          set -e
+          git restore --source "$SOURCE_SHA" --worktree "$source"
+          cat "$RUNNER_TEMP/registration-old.log"
+          test "$status" -eq 1
+          test "$(git hash-object "$regression")" = "$tests_before"
+          .venv/bin/python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          report = ET.parse(os.path.join(os.environ["RUNNER_TEMP"], "registration-old.xml"))
+          cases = report.findall(".//testcase")
+          assert len(cases) == 4, len(cases)
+          for case in cases:
+              failure = case.find("failure")
+              assert failure is not None, case.attrib
+              assert case.find("error") is None and case.find("skipped") is None, case.attrib
+              message = (failure.get("message") or "") + (failure.text or "")
+              assert "inputs" in message and "empty" in message, message
+          print("Negative control: all four new public-API cases failed only for the empty backward inputs")
+          PY
+          git diff --exit-code
+
+      - name: Run the complete image-registration test module
+        run: |
+          timeout 900 .venv/bin/python -m pytest tests/geometry/transform/test_image_registrator.py \
+            --device=cpu --dtype=float32,float64 -q --tb=short \
+            --junitxml="$RUNNER_TEMP/registration-new.xml" \
+            | tee "$RUNNER_TEMP/registration-new.log"
+
+      - name: Run all repository pre-commit hooks
+        if: matrix.torch == '2.15.0'
+        run: timeout 900 pixi run -e default pre-commit-all
+
+      - name: Run repository type checking
+        if: matrix.torch == '2.15.0'
+        run: timeout 900 pixi run -e default typecheck
+
+      - name: Verify unchanged source after checks
+        if: always()
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          git diff --exit-code
+          git diff --cached --exit-code
+
+      - name: Upload regression receipts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: registration-regression-torch-${{ matrix.torch }}
+          path: |
+            ${{ runner.temp }}/registration-old.xml
+            ${{ runner.temp }}/registration-old.log
+            ${{ runner.temp }}/registration-new.xml
+            ${{ runner.temp }}/registration-new.log
+          retention-days: 7
+          if-no-files-found: warn
